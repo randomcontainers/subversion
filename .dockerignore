@@ -1,4 +1,5 @@
 *
 !keys/subversion-release.gpg
+!runtime-deps.alpine
 !runtime-deps.ubuntu
 !scripts/verify-release.sh
