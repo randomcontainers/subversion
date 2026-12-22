@@ -1,0 +1,145 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS source
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bzip2 gpgv \
+ && rm -rf /var/lib/apt/lists/*
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://archive.apache.org/dist/subversion/subversion-${VERSION}.tar.bz2 /src/
+ADD https://archive.apache.org/dist/subversion/subversion-${VERSION}.tar.bz2.asc /src/
+# The keys of the four people who signed 1.15.0, from https://downloads.apache.org/subversion/KEYS:
+#   Evgeny Kotkov    E7B2 A7F4 EC28 BE9F F8B3 8BA4 B64F FF12 09F9 FA74
+#   Timofei Zhakov   B593 8A45 4FEA DBD4 3565 E85F 2A56 BB63 2286 4335
+#   Nathan Hartman   3F8E 467C B336 6E30 13E1 120D 583F 00AD F981 C39F
+#   Branko Čibej     4BD6 0AD3 0B89 DDDC BD7B 4F72 96D0 F4F5 3675 8105
+# A release needs one good signature by any of them. One signed only by other
+# people fails until a signer's key is added to keys/subversion-release.gpg.
+COPY keys/subversion-release.gpg scripts/verify-release.sh /tmp/
+WORKDIR /src
+RUN set -eu; \
+    sh /tmp/verify-release.sh /tmp/subversion-release.gpg "subversion-${VERSION}.tar.bz2.asc" "subversion-${VERSION}.tar.bz2"; \
+    mkdir subversion; \
+    tar -xjf "subversion-${VERSION}.tar.bz2" -C subversion --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The base image's packages are recorded before anything is installed, so that
+# runtime-deps can leave them out. Every image that installs runtime-deps is
+# built on the same base.
+RUN dpkg-query -W -f '${Package}\n' | LC_ALL=C sort -u > /tmp/base-packages \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential \
+      libapr1-dev \
+      libaprutil1-dev \
+      libexpat1-dev \
+      liblz4-dev \
+      libserf-dev \
+      libsqlite3-dev \
+      libutf8proc-dev \
+      pkgconf \
+      zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY --link --from=source /src/subversion /src/subversion
+WORKDIR /src/subversion
+ARG JOBS
+# lz4 and utf8proc come from the distro, not from the copies in the tarball,
+# and so does SQLite. configure drops some features without an error when it
+# finds no library for them, so the header it writes is checked. The install
+# targets relink the libraries and are not safe to run in parallel.
+RUN set -eu; \
+    set -- \
+      --prefix=/usr/local \
+      --disable-static \
+      --disable-nls \
+      --with-apr=/usr \
+      --with-apr-util=/usr \
+      --with-serf \
+      --with-lz4 \
+      --with-utf8proc \
+      --without-apxs \
+      --without-berkeley-db \
+      --without-sasl \
+      --without-gnome-keyring \
+      --without-kwallet \
+      --without-libmagic \
+      --without-swig-perl \
+      --without-swig-python \
+      --without-swig-ruby \
+      --disable-javahl; \
+    CFLAGS=-O2 ./configure "$@"; \
+    echo "configure: $*" > /tmp/configure-options; \
+    for macro in SVN_HAVE_SERF SVN_HAVE_GPG_AGENT; do \
+      if ! grep -Eq "^#define ${macro} 1\$" subversion/svn_private_config.h; then echo "configure left out ${macro}" >&2; exit 1; fi; \
+    done; \
+    for macro in SVN_SQLITE_INLINE SVN_INTERNAL_LZ4 SVN_INTERNAL_UTF8PROC SVN_HAVE_SASL SVN_HAVE_LIBSECRET SVN_HAVE_KWALLET SVN_HAVE_LIBMAGIC; do \
+      if grep -E "^#define ${macro}( |\$)" subversion/svn_private_config.h; then echo "configure turned on ${macro}" >&2; exit 1; fi; \
+    done; \
+    make mkdir-init; \
+    make -j"${JOBS:-$(nproc)}" fsmod-lib ramod-lib serf-lib lib bin; \
+    make DESTDIR=/out install-fsmod-lib install-ramod-lib install-serf-lib install-lib install-bin; \
+    rm -rf /out/usr/local/include /out/usr/local/share; \
+    rm /out/usr/local/bin/svnbench /out/usr/local/bin/svnfsfs; \
+    find /out/usr/local/lib \( -name '*.la' -o -type l -name '*.so' \) -delete; \
+    find /out/usr/local -type f -exec strip --strip-unneeded {} +; \
+    find /out/usr/local/bin -type f | LC_ALL=C sort > /tmp/programs; \
+    printf '/out/usr/local/bin/%s\n' svn svnadmin svndumpfilter svnlook svnmucc svnrdump svnserve svnsync svnversion \
+      | diff - /tmp/programs
+
+ARG BASE_IMAGE
+ARG VERSION
+ARG SOURCE_SHA256
+# runtime-deps lists the packages that own the libraries the binaries load,
+# minus the base image's packages, plus the packages in runtime-deps.ubuntu.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    set -eu; \
+    meta=/out/usr/local/share/randomcontainers/subversion; \
+    mkdir -p "$meta/licenses"; \
+    cp LICENSE NOTICE "$meta/licenses/"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://archive.apache.org/dist/subversion/subversion-${VERSION}.tar.bz2" \
+      "https://archive.apache.org/dist/subversion/subversion-${VERSION}.tar.bz2.asc" \
+      > "$meta/source"; \
+    test "$(LD_LIBRARY_PATH=/out/usr/local/lib /out/usr/local/bin/svn --version --quiet)" = "${VERSION}"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "source-sha256: ${SOURCE_SHA256}"; \
+      echo "compiler: $(cc --version | sed -n 1p)"; \
+      cat /tmp/configure-options; \
+      for lib in apr-1 apr-util-1 serf-1 sqlite3 liblz4 libutf8proc expat zlib; do echo "${lib}: $(pkg-config --modversion "$lib")"; done; \
+    } > "$meta/buildinfo"; \
+    find /out/usr/local -type f \( -perm -u+x -o -name '*.so*' \) -print0 \
+      | xargs -0 env LD_LIBRARY_PATH=/out/usr/local/lib ldd > /tmp/ldd 2>&1 || true; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/out\// { print $3 }' /tmp/ldd | sort -u > /tmp/libs; \
+    test -s /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | LC_ALL=C sort -u | LC_ALL=C comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"; \
+    grep -qx libserf-1-1 "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+COPY --link --from=build /out/usr/local/ /usr/local/
+# The programs share the libsvn libraries in /usr/local/lib and have no RPATH,
+# so the loader finds them through the cache that ldconfig writes.
+RUN set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /usr/local/share/randomcontainers/subversion/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    ldconfig; \
+    install -d -m 1777 /work /cache
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "svn"]
+CMD ["--help"]
