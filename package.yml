@@ -1,0 +1,359 @@
+name: subversion
+title: Apache Subversion
+summary: Subversion client and repository tools to check out, commit, branch and merge over HTTPS, svn:// and SSH, and to dump, load and mirror repositories.
+homepage: https://subversion.apache.org/
+# BSD-3-Clause is the X.509 parser from TropicSSL and HPND-Markus-Kuhn the
+# character width table in libsvn_subr. The copies of lz4 and utf8proc in the
+# tarball are not compiled; the distro's libraries are used.
+license: Apache-2.0 AND BSD-3-Clause AND HPND-Markus-Kuhn
+upstream:
+  source: github-tag
+  # The read-only mirror of the Subversion repository. Release tags look like
+  # 1.15.0; release candidates (1.15.0-rc1) do not match.
+  repository: apache/subversion
+  tag-pattern: '^(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 1.15.0
+  # The archive keeps every release; the download mirrors only the current
+  # ones. The .sha512 file there is the bare hash without a file name, which
+  # the checksums key cannot read, so the signatures vouch for a new tarball.
+  artifact:
+    url: https://archive.apache.org/dist/subversion/subversion-{version}.tar.bz2
+    signature: https://archive.apache.org/dist/subversion/subversion-{version}.tar.bz2.asc
+    sha256: dfb7b1e5270c7def971ccbd5938b0c03b1b5bd60b6674a2d8a74a9560839fb8c
+image:
+  entrypoint: [svn]
+  cmd: [--help]
+test:
+  - |
+    for tool in svn svnadmin svndumpfilter svnlook svnrdump svnserve svnsync svnversion; do
+      got=$("$tool" --version --quiet)
+      if [ "$got" != "$VERSION" ]; then
+        echo "$tool: expected version $VERSION, got '$got'" >&2
+        exit 1
+      fi
+    done
+    # svnmucc has no --quiet option.
+    svnmucc --version > svnmucc.txt
+    case $(sed -n 1p svnmucc.txt) in
+      "svnmucc, version $VERSION "*) ;;
+      *) echo "expected 'svnmucc, version $VERSION', got:" >&2; cat svnmucc.txt >&2; exit 1 ;;
+    esac
+    svn --version --config-dir "$PWD/config" > version.txt
+    for line in \
+      '* ra_svn : Module for accessing a repository using the svn network protocol.' \
+      '* ra_local : Module for accessing a repository on local disk.' \
+      '* ra_serf : Module for accessing a repository via WebDAV protocol using serf.' \
+      "  - handles 'https' scheme" \
+      "* Plaintext cache in $PWD/config" \
+      '* GPG-Agent'; do
+      if ! grep -Fxq -e "$line" version.txt; then
+        echo "svn --version does not list '$line':" >&2
+        cat version.txt >&2
+        exit 1
+      fi
+    done
+  - |
+    # Two users change the same file on trunk and on a branch, and the branch
+    # is merged. The next test uses the repository too.
+    svnadmin create repo
+    url="file://$PWD/repo"
+    svn mkdir -q --username alice -m 'Create the layout' "$url/trunk" "$url/branches"
+    svn checkout -q "$url/trunk" wc
+    printf '%s\n' one two three four > wc/numbers.txt
+    svn add -q wc/numbers.txt
+    svn commit --username alice -m 'Add the numbers' wc > commit.txt
+    if ! grep -Fxq 'Committed revision 2.' commit.txt; then
+      echo "expected 'Committed revision 2.', got:" >&2
+      cat commit.txt >&2
+      exit 1
+    fi
+    svn copy -q --username bob -m 'Create a branch' "$url/trunk" "$url/branches/edit"
+    echo five >> wc/numbers.txt
+    svn commit -q --username alice -m 'Add a number' wc
+    svn checkout -q "$url/branches/edit" edit
+    printf '%s\n' one 'two and a half' three four > edit/numbers.txt
+    svn commit -q --username bob -m 'Change a number' edit
+    svn update -q wc
+    svn merge "$url/branches/edit" wc > merge.txt
+    {
+      svn status wc
+      svn propget svn:mergeinfo wc
+      cat wc/numbers.txt
+    } > merged.txt
+    printf '%s\n' ' M      wc' 'M       wc/numbers.txt' /branches/edit:3-5 \
+      one 'two and a half' three four five > merged.want
+    if ! cmp -s merged.want merged.txt; then
+      echo 'unexpected merge result (< expected, > got):' >&2
+      diff merged.want merged.txt >&2 || true
+      cat merge.txt >&2
+      exit 1
+    fi
+    svn commit -q --username alice -m 'Merge the branch' wc
+    svn blame "$url/trunk/numbers.txt" > blame.txt
+    printf '%6d %10s %s\n' 2 alice one 6 alice 'two and a half' 2 alice three 2 alice four 4 alice five > blame.want
+    if ! cmp -s blame.want blame.txt; then
+      echo 'unexpected blame (< expected, > got):' >&2
+      diff blame.want blame.txt >&2 || true
+      exit 1
+    fi
+    # -g looks through the merge and names the author on the branch.
+    svn blame -g "$url/trunk/numbers.txt" > blame-g.txt
+    if ! grep -Fxq 'G      5        bob two and a half' blame-g.txt; then
+      echo 'svn blame -g does not credit revision 5 by bob:' >&2
+      cat blame-g.txt >&2
+      exit 1
+    fi
+    svn log -q "$url" | awk -F ' [|] ' '/^r/ { print $1, $2 }' > log.txt
+    printf '%s\n' 'r6 alice' 'r5 bob' 'r4 alice' 'r3 bob' 'r2 alice' 'r1 alice' > log.want
+    if ! cmp -s log.want log.txt; then
+      echo 'unexpected log (< expected, > got):' >&2
+      diff log.want log.txt >&2 || true
+      exit 1
+    fi
+    for file in wc/numbers.txt wc/.svn/wc.db repo/db/current; do
+      owner=$(stat -c %u "$file")
+      if [ "$owner" != "$(id -u)" ]; then
+        echo "$file belongs to UID $owner, not $(id -u)" >&2
+        exit 1
+      fi
+    done
+  - |
+    # Copies the repository of the previous test in three ways and compares
+    # the history and the files of each copy.
+    url="file://$PWD/repo"
+    svnadmin verify -q repo
+    svnadmin dump -q repo > repo.dump
+    svnadmin create loaded
+    svnadmin load -q loaded < repo.dump
+    svnrdump dump -q "$url" > remote.dump
+    svnadmin create remote
+    svnadmin load -q remote < remote.dump
+    svnadmin create mirror
+    printf '%s\n' '#!/bin/sh' 'exit 0' > mirror/hooks/pre-revprop-change
+    chmod +x mirror/hooks/pre-revprop-change
+    svnsync initialize -q "file://$PWD/mirror" "$url"
+    svnsync synchronize -q "file://$PWD/mirror"
+    svn log --xml "$url" > repo.log
+    svn export -q "$url" repo.files
+    for copy in loaded remote mirror; do
+      svn log --xml "file://$PWD/$copy" > "$copy.log"
+      svn export -q "file://$PWD/$copy" "$copy.files"
+      if ! diff repo.log "$copy.log" >&2 || ! diff -r repo.files "$copy.files" >&2; then
+        echo "$copy differs from the original repository" >&2
+        exit 1
+      fi
+    done
+    # Without the branch, revisions 3 and 5 are empty and dropped.
+    svndumpfilter include --quiet --drop-empty-revs --renumber-revs --skip-missing-merge-sources trunk \
+      < repo.dump > trunk.dump
+    svnadmin create filtered
+    svnadmin load -q filtered < trunk.dump
+    youngest=$(svnlook youngest filtered)
+    if [ "$youngest" != 4 ]; then
+      echo "expected 4 revisions after filtering, got $youngest" >&2
+      exit 1
+    fi
+    svnlook cat repo trunk/numbers.txt > numbers.want
+    svnlook cat filtered trunk/numbers.txt > numbers.txt
+    cmp numbers.want numbers.txt >&2
+    name=$(printf 'gr\303\274n.txt')
+    echo green > new.txt
+    svnmucc -u alice -m 'Tag 1.0' -U "$url" mkdir tags cp HEAD trunk tags/1.0 put new.txt "trunk/$name" > mucc.txt
+    if ! grep -q '^r7 committed by alice at ' mucc.txt; then
+      echo "expected revision 7 by alice, got:" >&2
+      cat mucc.txt >&2
+      exit 1
+    fi
+    {
+      svnlook log repo
+      svnlook changed repo | LC_ALL=C sort
+    } > changed.txt
+    printf '%s\n' 'Tag 1.0' 'A   tags/' 'A   tags/1.0/' "A   trunk/$name" > changed.want
+    if ! cmp -s changed.want changed.txt; then
+      echo 'unexpected svnlook output (< expected, > got):' >&2
+      diff changed.want changed.txt >&2 || true
+      exit 1
+    fi
+    svn update -q wc
+    test -s "wc/$name" || { echo "svn update did not write $name" >&2; exit 1; }
+    echo six >> wc/numbers.txt
+    got=$(svnversion wc)
+    if [ "$got" != 7M ]; then
+      echo "expected svnversion to print 7M, got $got" >&2
+      exit 1
+    fi
+  - |
+    # svnserve on 127.0.0.1:3690 with a password file.
+    svnadmin create served
+    printf '%s\n' '[general]' 'anon-access = none' 'auth-access = write' 'password-db = passwd' \
+      > served/conf/svnserve.conf
+    printf '%s\n' '[users]' 'alice = s3cret' > served/conf/passwd
+    svnserve -d --foreground --listen-host 127.0.0.1 --listen-port 3690 -r "$PWD" > svnserve.log 2>&1 &
+    server=$!
+    # 0100007F:0E6A is 127.0.0.1:3690, and state 0A is LISTEN.
+    i=0
+    until grep -q ' 0100007F:0E6A 00000000:0000 0A ' /proc/net/tcp; do
+      i=$((i + 1))
+      if [ "$i" -gt 100 ]; then
+        echo 'svnserve does not listen on 127.0.0.1:3690:' >&2
+        cat svnserve.log >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    url=svn://127.0.0.1/served
+    client() {
+      svn "$@" --non-interactive --username alice --config-dir "$PWD/client"
+    }
+    rc=0
+    client info --password wrong "$url" > wrong.txt 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -Fq 'Password incorrect' wrong.txt; then
+      echo "expected exit status 1 and 'Password incorrect', got $rc:" >&2
+      cat wrong.txt >&2
+      exit 1
+    fi
+    client mkdir -q --password s3cret -m 'Add trunk' "$url/trunk"
+    client checkout -q --password s3cret "$url/trunk" served-wc
+    author=$(svnlook author served)
+    if [ "$author" != alice ]; then
+      echo "expected author alice, got '$author'" >&2
+      exit 1
+    fi
+    # A run without a terminal does not save the password unless told to.
+    if grep -rq s3cret client; then
+      echo 'svn saved the password without being asked to' >&2
+      exit 1
+    fi
+    # svn does not add a password to a login it has already saved without one.
+    rm client/auth/svn.simple/*
+    client info --password s3cret --config-option servers:global:store-plaintext-passwords=yes "$url" > info.txt
+    if ! grep -rq s3cret client/auth/svn.simple; then
+      echo 'svn did not save the password with store-plaintext-passwords=yes' >&2
+      exit 1
+    fi
+    client info "$url" > info.txt
+    kill "$server"
+    wait "$server" || true
+  - |
+    # svn+ssh with a stand-in for ssh, which notes its arguments and runs the
+    # remote command here.
+    cat > fake-ssh <<'EOF'
+    #!/bin/sh
+    printf '%s\n' "$*" > ssh-args.txt
+    shift
+    exec "$@" -r "$PWD" --tunnel-user carol
+    EOF
+    chmod +x fake-ssh
+    svnadmin create tunnel
+    SVN_SSH="$PWD/fake-ssh" svn mkdir -q -m 'Add trunk' svn+ssh://carol@svn.example.com/tunnel/trunk
+    got="$(cat ssh-args.txt), author $(svnlook author tunnel)"
+    if [ "$got" != 'carol@svn.example.com svnserve -t, author carol' ]; then
+      echo "unexpected ssh arguments or author: $got" >&2
+      exit 1
+    fi
+    # svn works without HOME and without a user name. A UID that has no
+    # passwd entry leaves the author of a local commit empty.
+    got=$(env -u HOME svn list "file://$PWD/tunnel")
+    if [ "$got" != trunk/ ]; then
+      echo "expected svn list to print trunk/, got '$got'" >&2
+      exit 1
+    fi
+    env -u HOME svn mkdir -q -m 'Add tags' "file://$PWD/tunnel/tags"
+    author=$(svnlook author tunnel)
+    if ! getent passwd "$(id -u)" > /dev/null && [ -n "$author" ]; then
+      echo "expected no author for UID $(id -u), got '$author'" >&2
+      exit 1
+    fi
+  - |
+    # HTTP and HTTPS go through serf. A server on 127.0.0.1:8089 reads each
+    # request and answers 403, and nothing listens on port 9.
+    printf 'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' > response.http
+    if command -v perl > /dev/null; then
+      perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 8089, Listen => 5, ReuseAddr => 1) or die "listen: $@\n";
+        open(my $log, ">>", "requests.log") or die "requests.log: $!\n";
+        $log->autoflush(1);
+        while (my $c = $s->accept) {
+          my $n = 0;
+          while (defined(my $l = <$c>)) {
+            print {$log} $l;
+            $n = $1 if $l =~ /^Content-Length: *(\d+)/i;
+            last if $l =~ /^\r?\n\z/;
+          }
+          read($c, my $body, $n) if $n;
+          open(my $r, "<", "response.http") or die "response.http: $!\n";
+          print {$c} <$r>;
+          close $r;
+          close $c;
+        }' &
+    else
+      cat > respond.sh <<'EOF'
+    cr=$(printf '\r')
+    n=0
+    while IFS= read -r line; do
+      printf '%s\n' "$line" >> requests.log
+      line=${line%"$cr"}
+      case $line in
+        [Cc]ontent-[Ll]ength:*) n=${line##*[: ]} ;;
+        '') break ;;
+      esac
+    done
+    head -c "$n" > /dev/null
+    cat response.http
+    EOF
+      nc -lk -s 127.0.0.1 -p 8089 -e sh respond.sh &
+    fi
+    server=$!
+    i=0
+    until grep -q ' 0100007F:1F99 00000000:0000 0A ' /proc/net/tcp; do
+      i=$((i + 1))
+      if [ "$i" -gt 100 ]; then echo 'nothing listens on 127.0.0.1:8089' >&2; exit 1; fi
+      sleep 0.1
+    done
+    rc=0
+    svn info --non-interactive http://127.0.0.1:8089/repo > http.txt 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -Fq "Access to '/repo' forbidden" http.txt \
+        || ! grep -q '^OPTIONS /repo HTTP/1.1' requests.log || ! grep -Fq "User-Agent: SVN/$VERSION " requests.log; then
+      echo "expected an OPTIONS request and exit status 1 after the 403, got $rc:" >&2
+      cat http.txt requests.log >&2
+      exit 1
+    fi
+    kill "$server"
+    rc=0
+    svn info --non-interactive https://127.0.0.1:9/repo > https.txt 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ] || ! grep -Fq 'Connection refused' https.txt; then
+      echo "expected exit status 1 and a refused connection, got $rc:" >&2
+      cat https.txt >&2
+      exit 1
+    fi
+examples:
+  - title: Check out a project over HTTPS
+    command: docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/subversion checkout https://svn.example.com/repo/trunk project
+  - title: Commit from a CI job with the password in a variable
+    command: printf '%s\n' "$SVN_PASSWORD" | docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/subversion commit --non-interactive --no-auth-cache --username ci --password-from-stdin -m 'Update the changelog' project
+  - title: Back up a remote repository to a dump file
+    command: docker run --rm --entrypoint svnrdump ghcr.io/randomcontainers/subversion dump -q https://svn.example.com/repo > repo.dump
+combos:
+  - with: [openssh-client]
+    default: true
+    base: subversion
+    summary: Subversion with the OpenSSH client, for repositories reached over svn+ssh.
+    test:
+      - |
+        # svn runs ssh from PATH, the OpenSSH client's wrapper, which works
+        # for a UID without a passwd entry. ssh -v prints its version before
+        # it finds that nothing listens on port 9.
+        command -v ssh > ssh-path.txt
+        printf '%s\n' /usr/local/bin/ssh > ssh-path.want
+        cmp -s ssh-path.want ssh-path.txt || { echo "ssh is $(cat ssh-path.txt), expected /usr/local/bin/ssh" >&2; exit 1; }
+        ssh_version=$(cat /usr/local/share/randomcontainers/openssh-client/version)
+        rc=0
+        SVN_SSH='ssh -v -p 9' svn info svn+ssh://svn@127.0.0.1/repo > svn-ssh.log 2>&1 || rc=$?
+        if [ "$rc" -ne 1 ] || ! grep -qF "OpenSSH_$ssh_version, OpenSSL " svn-ssh.log \
+            || ! grep -qF 'ssh: connect to host 127.0.0.1 port 9: Connection refused' svn-ssh.log; then
+          echo "expected svn to fail after OpenSSH_$ssh_version found nothing on port 9, got $rc:" >&2
+          cat svn-ssh.log >&2
+          exit 1
+        fi
